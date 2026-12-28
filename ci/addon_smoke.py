@@ -12,20 +12,30 @@ With --hooks, the repo's upgrade-check hooks (seed, then verify, then smoke, the
 that same running container, as the Store runs them (from the mock Supervisor's container): seed writes data and
 verify reads it back, on one version instead of across an upgrade. A hook that fails fails the test.
 
-It fails when the add-on did not start, or when its log up to the end of the start (before any hook runs) has a line
-with an error level: the same rule as version_control's rebuild start check (tools/rebuild.py LOG_ERROR /
-LOG_EXPECTED). Error lines logged later, while the hooks run, are only warnings: the hooks judge their own work, and
-some of it (Immich's verify deletes an upload while Immich still indexes it) makes the add-on log an error.
+It fails when the add-on did not start, or when its log up to the end of the start (before any hook runs) has an
+error line: one with an error level, the rule of version_control's rebuild start check (tools/rebuild.py LOG_ERROR /
+LOG_EXPECTED), or a lowercase `error:` or Node/JavaScript-style `Error:` / `TypeError:` line, which that rule misses
+(a count such as "0 errors" is not an error line). Error lines logged later, while the hooks run, are only warnings:
+the hooks judge their own work, and some of it (Immich's verify deletes an upload while Immich still indexes it) makes
+the add-on log an error.
 
   python ci/addon_smoke.py --tooling <Store checkout>/.addon-sync --addon-dir knxd --image local/knxd:0.6.1
+
+An add-on with host_network: true runs in the host's network namespace, so it would serve DHCP, DNS or KNX on the
+machine's real network: the script refuses it (exit 2) unless GITHUB_ACTIONS=true, that is, outside a GitHub-hosted
+runner.
 
 --tooling is a checkout of WOOWTECH/Woow_HA_App_Store at a fixed commit (the workflow pins it). Needs Docker and
 PyYAML. Exit 0: started with no error line; 1: did not start or logged an error; 2: the test could not run.
 """
-import argparse, pathlib, re, subprocess, sys, tempfile
+import argparse, os, pathlib, re, subprocess, sys, tempfile
 
-# version_control tools/rebuild.py: an error *level* (bashio/Python logging, Go level=, nginx [error]), not the word.
-LOG_ERROR = re.compile(r'\b(?:ERROR|FATAL|CRITICAL)\b|\blevel=(?:error|fatal)\b|\[(?:error|crit|alert|emerg)\]')
+# version_control tools/rebuild.py: an error *level* (bashio/Python logging, Go level=, nginx [error]), not the word;
+# plus a lowercase `error:` and a Node/JavaScript `Error:` / `TypeError:` / `PostgresError:` (component-updates/396
+# review), which have no level. The colon must follow the word directly: "0 errors", "lastError:" and "on_error:" are
+# not error lines.
+LOG_ERROR = re.compile(r'\b(?:ERROR|FATAL|CRITICAL)\b|\blevel=(?:error|fatal)\b|\[(?:error|crit|alert|emerg)\]'
+                       r'|\berror:|\b(?:[A-Z][A-Za-z]*)?Error:')
 # Lines that tools/rebuild.py also accepts on a first start from empty data.
 LOG_EXPECTED = re.compile(r'ERROR:\s+relation "system_metadata" does not exist|FATAL:\s+the database system is starting up')
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
@@ -47,10 +57,15 @@ def main(argv=None):
     a = p.parse_args(argv)
     sys.path.insert(0, str(a.tooling.resolve()))
     import yaml
-    import upgrade_runtime as rt
-    from upgrade_check import startup_probe, upgrade_settings
 
     config = yaml.safe_load((a.addon_dir / 'config.yaml').read_text(encoding='utf-8'))
+    # Checked before anything is imported or started from the Store tooling.
+    if config.get('host_network') is True and os.environ.get('GITHUB_ACTIONS') != 'true':
+        print(f'::error title=Smoke test refused::{config.get("slug")} has host_network: true, so it would run on this '
+              "machine's real network (DHCP, DNS, KNX...); it runs only on a GitHub-hosted runner (GITHUB_ACTIONS=true)")
+        return 2
+    import upgrade_runtime as rt
+    from upgrade_check import startup_probe, upgrade_settings
     hooks = a.addon_dir / 'upgrade-check'
     settings_path = hooks / 'settings.yaml'
     settings = yaml.safe_load(settings_path.read_text(encoding='utf-8')) if settings_path.exists() else None
